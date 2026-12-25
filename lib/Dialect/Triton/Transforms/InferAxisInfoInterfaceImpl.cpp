@@ -195,7 +195,9 @@ struct AddSubOpInferAxisInfoOpInterface
     if (lhs.getStrideValue(dim) == AxisInfoExt::kStrideValueInitValue ||
         rhs.getStrideValue(dim) == AxisInfoExt::kStrideValueInitValue)
       return AxisInfoExt::kStrideValueInitValue;
-    return std::abs(applyOp(lhs.getStrideValue(dim), rhs.getStrideValue(dim)));
+    // Negative strides must not be treated as forward strides.
+    auto delta = applyOp(lhs.getStrideValue(dim), rhs.getStrideValue(dim));
+    return delta < 0 ? AxisInfoExt::kStrideValueInitValue : delta;
   }
 
   int64_t getDivisibility(OpTy op, const AxisInfoExt &lhs,
