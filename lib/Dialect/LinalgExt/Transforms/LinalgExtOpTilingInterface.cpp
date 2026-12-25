@@ -1898,16 +1898,36 @@ struct LinalgExtOpTilingInterface<triton::linalg_ext::ScanOp>
                           unsigned resultNumber, ArrayRef<OpFoldResult> offsets,
                           ArrayRef<OpFoldResult> sizes) const {
     triton::linalg_ext::ScanOp scanOp = cast<triton::linalg_ext::ScanOp>(op);
-    SmallVector<OpFoldResult> domainOffsets, domainSizes;
-    domainOffsets.assign(offsets.begin(), offsets.end());
-    domainSizes.assign(sizes.begin(), sizes.end());
-    int64_t numOutputs = scanOp.outputs().size();
-    if (resultNumber >= numOutputs && !scanOp.getDimensions().empty()) {
+    Location loc = op->getLoc();
+    SmallVector<OpFoldResult> domainOffsets(offsets), domainSizes(sizes);
+    SmallVector<OpFoldResult> sliceOffsets;
+    if (!scanOp.getDimensions().empty()) {
       int64_t dim = scanOp.getDimensions()[0];
-      auto inputSizes = getDims(builder, op->getLoc(), scanOp.inputs()[0]);
-      domainOffsets.insert(domainOffsets.begin() + dim,
-                           builder.getIndexAttr(0));
-      domainSizes.insert(domainSizes.begin() + dim, inputSizes[dim]);
+      auto zero = builder.getIndexAttr(0);
+      if (resultNumber >= scanOp.outputs().size()) {
+        // The final accumulator depends on the entire scan dimension.
+        auto extent = getDims(builder, loc, scanOp.inputs()[0])[dim];
+        domainOffsets.insert(domainOffsets.begin() + dim, zero);
+        domainSizes.insert(domainSizes.begin() + dim, extent);
+      } else if (scanOp.getReverse() || getConstantIntValue(offsets[dim]) != 0) {
+        // A fused consumer can request an interior tile. Starting a scan
+        // there with the original init loses the carry from preceding tiles.
+        // Scan from the appropriate boundary, then slice the requested tile.
+        sliceOffsets.assign(offsets.size(), zero);
+        Value start =
+            getValueOrCreateConstantIndexOp(builder, loc, offsets[dim]);
+        if (scanOp.getReverse()) {
+          Value extent = getDimValue(builder, loc, scanOp.inputs()[0], dim);
+          domainSizes[dim] =
+              builder.createOrFold<arith::SubIOp>(loc, extent, start);
+        } else {
+          Value size = getValueOrCreateConstantIndexOp(builder, loc, sizes[dim]);
+          domainOffsets[dim] = zero;
+          domainSizes[dim] =
+              builder.createOrFold<arith::AddIOp>(loc, start, size);
+          sliceOffsets[dim] = offsets[dim];
+        }
+      }
     }
     auto tilingInterfaceOp = cast<TilingInterface>(op);
     FailureOr<TilingResult> tilingResult =
@@ -1915,6 +1935,12 @@ struct LinalgExtOpTilingInterface<triton::linalg_ext::ScanOp>
                                                  domainSizes);
     if (failed(tilingResult))
       return op->emitOpError("failed to generate tiled implementation");
+    Value tile = tilingResult->tiledValues[resultNumber];
+    if (!sliceOffsets.empty()) {
+      SmallVector<OpFoldResult> strides(sizes.size(), builder.getIndexAttr(1));
+      tile = getSimpliedSlice(builder, loc, tile, sliceOffsets, sizes, strides);
+    }
+    tilingResult->tiledValues = {tile};
     return tilingResult;
   }
 
